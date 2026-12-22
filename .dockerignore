@@ -1,4 +1,27 @@
+# Version control
+.git
+.gitignore
+
+# CI/CD config
+.circleci
+
+# Documentation
+*.md
+LICENSE
+
+# Node dependencies (installed fresh during build)
+node_modules
 frontend/node_modules
+
+# Build output (rebuilt during Docker build)
 frontend/build
+
+# Test artifacts
+frontend/coverage
+frontend/junit.xml
+frontend/report.xml
+frontend/e2e
+
+# Docker config files themselves
 .dockerignore
 Dockerfile
