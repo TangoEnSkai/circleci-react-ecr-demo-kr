@@ -7,6 +7,8 @@
 
 # testing
 /coverage
+/junit.xml
+/report.xml
 
 # production
 /build

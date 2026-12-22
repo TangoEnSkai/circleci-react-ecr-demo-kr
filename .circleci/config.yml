@@ -10,13 +10,15 @@ version: 2.1
 # by CircleCI, our partners, or our community.
 orbs:
   # docs: https://circleci.com/developer/orbs/orb/circleci/aws-ecr
-  aws-ecr: circleci/aws-ecr@8.1.2
+  aws-ecr: circleci/aws-ecr@9.3.2
+  # docs: https://circleci.com/developer/orbs/orb/circleci/aws-cli
+  aws-cli: circleci/aws-cli@5.1
   # docs: https://circleci.com/developer/orbs/orb/circleci/browser-tools
-  browser-tools: circleci/browser-tools@1.4.0
+  browser-tools: circleci/browser-tools@1.4.9
   # docs: https://circleci.com/developer/orbs/orb/circleci/node
-  node: circleci/node@5.0.3
+  node: circleci/node@6.1.0
   # docs: https://github.com/CircleCI-Public/slack-orb/wiki
-  slack: circleci/slack@4.10
+  slack: circleci/slack@4.13.3
 
 
 ###############################################################################
@@ -43,7 +45,13 @@ slack_notify_cci_deploy_fail: &slack_notify_cci_deploy_fail
   slack/notify:
     channel: cci-demo
     event: fail # this will trigger the slack notification when job status is fail
-    template: success_tagged_deploy_1
+    template: basic_fail_1
+
+# Branch filter: deploy path only runs on main
+filters_main_only: &filters_main_only
+  filters:
+    branches:
+      only: main
 
 
 ###############################################################################
@@ -55,38 +63,40 @@ workflows:
   test-and-deploy:
     jobs:
       - dependencies
-      - node/test:
+      - unit-test:
           requires:
             - dependencies
-          app-dir: "~/project/frontend"
-          version: 18.8.0
-          name: unit-test
-          run-command: test:ci
-          test-results-path: frontend/junit.xml # for uploading test results.
-          post-steps:
-            - *slack_notify_cci_fail
-            - *slack_notify_cci_success
       - e2e-test-parallel:
           requires:
             - dependencies
       - lint:
           requires:
             - dependencies
+      - audit:
+          requires:
+            - dependencies
+      # The following jobs only run on the main branch to avoid wasting
+      # credits and generating approval noise on every feature branch push.
       - slack/on-hold:
+          <<: *filters_main_only
           requires:
             - unit-test
             - lint
+            - audit
+            - e2e-test-parallel
           name: on-hold-notification
       - need-approval:
+          <<: *filters_main_only
           requires:
             - on-hold-notification
           type: approval
       - deploy:
+          <<: *filters_main_only
           context:
             - aws-deploy
           requires:
             - need-approval
- 
+
 ###############################################################################
 ##### Jobs ####################################################################
 ###############################################################################
@@ -95,58 +105,92 @@ workflows:
 jobs:
   dependencies:
     docker:
-      - image: cimg/node:18.10.0
+      - image: cimg/node:22.0
     steps:
       - checkout
       - node/install-packages:
-          app-dir: "~/project/frontend"
+          app-dir: ~/project/frontend
           pkg-manager: npm
       - persist_to_workspace:
           root: ~/project/frontend
           paths: .
-      - *slack_notify_cci_success
       - *slack_notify_cci_fail
-  
-  lint:
+
+  unit-test:
     docker:
-      - image: cimg/node:18.10.0
+      - image: cimg/node:22.0
     steps:
       - attach_workspace:
           at: ~/project/frontend
       - run:
-          name: "run eslint"
-          command: |
-            frontend/node_modules/.bin/eslint frontend/src
+          name: run unit tests with coverage
+          working_directory: ~/project/frontend
+          command: npm run test:ci
+      - store_test_results:
+          path: ~/project/frontend
+      - *slack_notify_cci_fail
       - *slack_notify_cci_success
+
+  lint:
+    docker:
+      - image: cimg/node:22.0
+    steps:
+      - attach_workspace:
+          at: ~/project/frontend
+      - run:
+          name: run eslint
+          working_directory: ~/project/frontend
+          command: node_modules/.bin/eslint src
+      - *slack_notify_cci_success
+      - *slack_notify_cci_fail
+
+  audit:
+    docker:
+      - image: cimg/node:22.0
+    steps:
+      - attach_workspace:
+          at: ~/project/frontend
+      - run:
+          name: run npm audit
+          working_directory: ~/project/frontend
+          # Build tools never reach the image, so only runtime packages can fail this.
+          command: npm audit --omit=dev --audit-level=critical
       - *slack_notify_cci_fail
 
   e2e-test-parallel:
     parallelism: 10
     docker:
-      - image: cimg/node:16.18.0-browsers
-    resource_class: large # Docker resource class
-    working_directory: frontend
+      - image: cimg/node:22.0-browsers
+    resource_class: large
+    working_directory: ~/project/frontend
     steps:
       - attach_workspace:
           at: ~/project/frontend
       - browser-tools/install-chrome
-      - run: |
-          TEST_FILES=$(circleci tests glob "e2e/*.spec.ts" | circleci tests split --split-by=timings)
-          echo ${TEST_FILES}
-          npm run e2e -file=$TEST_FILES
+      - run:
+          no_output_timeout: 10m
+          command: |
+            TEST_FILES=$(circleci tests glob "e2e/*.spec.ts" | circleci tests split --split-by=timings)
+            echo ${TEST_FILES}
+            npm run e2e -file=$TEST_FILES
 
   # docs: deploy to aws ecr/ecs https://circleci.com/docs/ecs-ecr
   deploy:
     machine:
       docker_layer_caching: true
       resource_class: arm.large
-      image: ubuntu-2004:current
+      image: ubuntu-2204:current
     steps:
       # Build and push the Docker image to AWS ECR
-      - aws-ecr/build-and-push-image:
-          assume-web-identity: true
-          create-repo: true
-          role-arn: "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${AWS_ROLE_NAME}"
+      # aws-ecr@9.x uses the aws-cli orb for auth (assume-web-identity/role-arn
+      # params were removed in v9; auth is now delegated via the auth steps param)
+      - aws-ecr/build_and_push_image:
+          auth:
+            - aws-cli/setup:
+                role_arn: "arn:aws:iam::${AWS_ACCOUNT_ID}:role/${AWS_ROLE_NAME}"
+                profile_name: OIDC-USER
+          profile_name: OIDC-USER
+          create_repo: true
           platform: linux/arm64 # arm64 Docker image
           repo: "${AWS_REPO_NAME}"
           tag: "${CIRCLE_SHA1}-arm64"
